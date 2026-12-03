@@ -1402,20 +1402,6 @@ _SORT_CASES = {
     "unsplittable_with_inf_dim1": (lambda dt: _sort_inf_input(1, dt), 1, False),
 }
 
-# fp16 topk and sort indices come out tagged DL16_TO_FP32 (they
-# are cast through fp32), and when that index tensor is small enough to be
-# allocated a single stick along its stick dim, the D2H copy rejects it (#6685).
-# The values are correct. Any tiny fp16 -> fp32 result returned to the host
-# does the same, so this is not topk specific
-_TOPK_INDEX_D2H_REASON = (
-    "fp16 topk and sort indices come out tagged DL16_TO_FP32 (they are cast "
-    "through fp32), and when that index tensor is small enough to be allocated a "
-    "single stick along its stick dim, the D2H copy rejects it (#6685). The "
-    "values are correct. Any tiny fp16 -> fp32 result returned to the host does "
-    "the same, so this is not topk specific"
-)
-
-
 # keep_by_index / mask_by_index cases, as (shape, k, dim, fill value). Each runs
 # in fp16 (plain names) and fp32 (names suffixed _fp32) - see _masking_ops_params.
 _MASKING_OPS_CASES = {
@@ -2396,9 +2382,34 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         },
         ("test_topk_wide_dim", "test_topk_wide_dim_int64_indices"): {
             "param_sets": {
-                "n2048_k16": (2048, 16),
-                "n8192_k64": (8192, 64),
-                "n128256_k4": (128256, 4),
+                "n2048_k16": (2048, 16, torch.float32),
+                "n8192_k64": (8192, 64, torch.float32),
+                "n128256_k4": (128256, 4, torch.float32),
+                # Past the float16/bfloat16 index limit the topk ranks in float32.
+                **{
+                    f"n{n}_k{k}_{suffix}": (n, k, dtype)
+                    for n, k in ((2048, 16), (32000, 1), (128256, 4), (262144, 50))
+                    for dtype, suffix in (
+                        (torch.float16, "fp16"),
+                        (torch.bfloat16, "bf16"),
+                    )
+                },
+                # One row, as for a batch-1 sampler.
+                **{
+                    f"n262144_k{k}_{suffix}_one_row": (262144, k, dtype, 1)
+                    for k in (1, 50)
+                    for dtype, suffix in (
+                        (torch.float16, "fp16"),
+                        (torch.bfloat16, "bf16"),
+                    )
+                },
+            },
+        },
+        ("test_topk_one_row_upcast", "test_topk_of_upcast_one_row"): {
+            "param_sets": {
+                "1x1024": ((1, 1024),),
+                "1x2048": ((1, 2048),),
+                "1d_2048": ((2048,),),
             },
         },
         ("test_topk_rows", "test_topk_rows_past_lx"): {
@@ -2698,7 +2709,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     0,
                 ),
             },
-            "expect_fail": {"3d_k8_dim2_fp16": _TOPK_INDEX_D2H_REASON},
         },
         ("test_sort", "test_sort_cpu"): {
             "param_sets": {
@@ -2718,6 +2728,17 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     )
                     for n in (999, 1024)
                     for dtype, suffix in _SORT_DTYPES
+                },
+                # Past the float16/bfloat16 index limit (1024, 256) the sort ranks
+                # in float32.
+                **{
+                    f"2d_dim0_n{n}_{suffix}": (_sort_ties((n, 32), 11, dtype), 0, False)
+                    for n, dtype, suffix in (
+                        (1025, torch.float16, "fp16"),
+                        (2048, torch.float16, "fp16"),
+                        (257, torch.bfloat16, "bf16"),
+                        (1025, torch.bfloat16, "bf16"),
+                    )
                 },
                 **{
                     f"{ndim}d_n{n}_fp32": (
@@ -2749,16 +2770,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     0,
                     False,
                 ),
-            },
-            "expect_fail": {
-                "2d_dim0_n999_fp16": _TOPK_INDEX_D2H_REASON,
-                "2d_dim0_n1024_fp16": _TOPK_INDEX_D2H_REASON,
-                "2d_ties_dim1_desc_fp16": _TOPK_INDEX_D2H_REASON,
-                "2d_ties_last_dim_w60_fp16": _TOPK_INDEX_D2H_REASON,
-                "2d_ties_peeling_n165_dim0_desc_fp16": _TOPK_INDEX_D2H_REASON,
-                "2d_ties_unsplittable_n127_last_dim_fp16": _TOPK_INDEX_D2H_REASON,
-                "unsplittable_with_inf_dim0_fp16": _TOPK_INDEX_D2H_REASON,
-                "unsplittable_with_inf_dim1_fp16": _TOPK_INDEX_D2H_REASON,
             },
         },
         # (x, bins, min, max). The MoE router case is int32 expert ids with min=0,
@@ -12577,16 +12588,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         ref_values = _dlfloat16_saturating_ref(ref_values)
         self.compare_values_and_indices(fn, x, (ref_values, ref_indices))
 
-    @expects_raise
-    def test_sort_index_range_rejected(self):
-        # topkindex yields indices in the input dtype, which holds integers
-        # exactly only up to FP16_TOPK_MAX_DIM (1024) for fp16 and
-        # BF16_TOPK_MAX_DIM (256) for bf16, so a longer sort dim must be rejected.
-        for dtype, max_dim in ((torch.float16, 1024), (torch.bfloat16, 256)):
-            x = torch.randn(max_dim + 1, 8).to(dtype)
-            with pytest.raises(Exception, match="the indices are held in"):
-                _compile_and_run(lambda x: torch.sort(x, dim=0), [x], "spyre")
-
     def test_masking_ops_cpu(self, op, x, k: int, dim: int, fill_value: float):
         _, indices = torch.topk(x, k, dim=dim, largest=True)
         indices = indices.to(x.dtype)
@@ -12663,15 +12664,21 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             values.sort(-1).values, expected.sort(-1).values, atol=2e-3, rtol=0
         )
 
-    def test_topk_wide_dim_int64_indices(self, n: int, k: int):
+    def test_topk_wide_dim_int64_indices(
+        self, n: int, k: int, dtype: torch.dtype, rows: int = 4
+    ):
         # float32 indices are exact to 2**24, so a float32 topk gives exact int64
-        # indices at any width up to a full vocabulary (#5847). Each row holds
-        # k, k-1, ..., 1 at random positions on a zero background.
+        # indices at any width up to a full vocabulary (#5847); a float16/bfloat16
+        # dim past its index limit is ranked in float32. Each row holds k, k-1,
+        # ..., 1 at random positions on a zero background.
         g = torch.Generator().manual_seed(n)
-        x = torch.zeros(4, n)
-        positions = torch.stack([torch.randperm(n, generator=g)[:k] for _ in range(4)])
-        want = torch.arange(k, 0, -1).float().expand(4, k).contiguous()
+        x = torch.zeros(rows, n)
+        positions = torch.stack(
+            [torch.randperm(n, generator=g)[:k] for _ in range(rows)]
+        )
+        want = torch.arange(k, 0, -1).float().expand(rows, k).contiguous()
         x.scatter_(1, positions, want)
+        x, want = x.to(dtype), want.to(dtype)
 
         def fn(x):
             values, indices = torch.topk(x, k, dim=-1)
@@ -12682,13 +12689,45 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         assert torch.equal(values.cpu(), want)
         assert torch.equal(indices.cpu(), positions)
 
-    @expects_raise
-    def test_topk_fp16_wide_dim_rejected(self):
-        # A float16 index is exact only up to FP16_TOPK_MAX_DIM; a longer search
-        # dim must be rejected instead of returning wrong indices (#5847).
-        x = torch.randn(4, 2048).half()
-        with pytest.raises(Exception, match="the indices are held in float16"):
-            _compile_and_run(lambda x: torch.topk(x, 4, dim=-1), [x], "spyre")
+    def test_topk_of_upcast_one_row(self, shape):
+        # With one row the topk's reduced stick can move only onto the size-1 dim,
+        # so a restickify reads the staggered float16 -> float32 upcast; it must
+        # be restored to STANDARD first. 1-D runs as one row.
+        n = shape[-1]
+        x = ((torch.arange(n) * 7 % 1000) - 500).half().reshape(shape)
+
+        def fn(x):
+            values, indices = torch.topk(x.float(), 4, dim=-1)
+            return values, indices.to(torch.int64)
+
+        values, indices = torch.compile(fn, dynamic=False)(x.to("spyre"))
+        values, indices = values.cpu(), indices.cpu()
+        want = torch.topk(x.float(), 4, dim=-1).values
+        assert torch.equal(values, want)
+        assert torch.equal(x.float().gather(-1, indices), want)
+
+    def test_topk_fp16_wide_dim_nan_and_ties(self):
+        # Ranked in float32 past the float16 index limit, a topk still ranks a
+        # NaN of either sign first, and equal values lowest index first, as the
+        # float16 topk does. A host-made NaN can carry the sign bit, which the
+        # float32 topk would rank last.
+        n = 2048
+        x = torch.full((3, n), -5.0)
+        x[0, [n // 3, n - 1]] = 20.0
+        x[1, n // 2] = -float("nan")
+        x[1, n // 4] = 20.0
+        x[2] = 1.0
+        x = x.half()
+
+        def fn(x):
+            values, indices = torch.topk(x, 2, dim=-1)
+            return values, indices.to(torch.int64)
+
+        values, indices = torch.compile(fn, dynamic=False)(x.to("spyre"))
+        values, indices = values.cpu(), indices.cpu()
+        assert indices.tolist() == [[n // 3, n - 1], [n // 2, n // 4], [0, 1]]
+        assert values[1, 0].isnan()
+        assert values[[0, 2]].tolist() == [[20.0, 20.0], [1.0, 1.0]]
 
     def test_min_tuple_output_keepdim0(self):
         x = unique_randn_along_dim((5, 7), dim=1)
