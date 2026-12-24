@@ -120,6 +120,7 @@ from .pass_utils import (
     host_coordinates,
     device_coordinates,
     try_device_coordinates,
+    gather_index_coords,
     indirect_info_from_op,
     is_scan,
     is_index_masking_op,
@@ -2584,7 +2585,7 @@ def _multi_arg_pointwise_layouts(
         return [
             stl
             for stl in arg.layouts
-            for coords in [try_device_coordinates(stl, arg.dep, ind_sizes, op=op)]
+            for coords in [gather_index_coords(stl, arg.dep, ind_sizes, op=op)]
             if coords is not None and coords[-1] == 0
         ]
 
@@ -2598,7 +2599,7 @@ def _multi_arg_pointwise_layouts(
             if lane0:
                 arg.layouts[:] = lane0
             elif all(
-                try_device_coordinates(stl, arg.dep, ind_sizes, op=op) is None
+                gather_index_coords(stl, arg.dep, ind_sizes, op=op) is None
                 for stl in arg.layouts
             ):
                 relocated_index.add(arg.dep.name)

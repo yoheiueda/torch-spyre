@@ -4088,18 +4088,28 @@ def sparse_target_for_unservable_read(
     of ``stl`` (``restickify_dense_stl_to_sparse``) and is returned only if it
     serves the read; otherwise the host-shape layout is tried.  Only a STANDARD
     input in a restickify format can be moved.
+
+    An index already one entry per stick but read across several dims
+    (``index_spread_over_dims``) is moved to the host-shape layout, whose
+    entries a read walks in host order, unless it is in that layout already.
     """
     if (
         stl.device_dtype not in RESTICKIFY_SUPPORTED_DEVICE_DTYPES
         or stl.element_arrangement != ElementArrangement.STANDARD
-        or is_sparse_stl(stl)
-        or try_device_coordinates(stl, dep, indirect_sizes, op=op) is not None
     ):
         return None
-    candidates = [
-        restickify_dense_stl_to_sparse(stl, in_host),
-        sparse_stl_from_host(in_host),
-    ]
+    coords = try_device_coordinates(stl, dep, indirect_sizes, op=op)
+    candidates: "list[SpyreTensorLayout | None]"
+    if coords is not None and index_spread_over_dims(coords):
+        host_shape = sparse_stl_from_host(in_host)
+        candidates = [host_shape if host_shape != stl else None]
+    elif is_sparse_stl(stl) or coords is not None:
+        return None
+    else:
+        candidates = [
+            restickify_dense_stl_to_sparse(stl, in_host),
+            sparse_stl_from_host(in_host),
+        ]
     for target in candidates:
         if (
             target is not None
@@ -4128,6 +4138,83 @@ def _without_scatter_rows(
     if not zeros:
         return dep
     return dataclasses.replace(dep, index=sympy_subs(dep.index, zeros))
+
+
+def flat_index_target(
+    in_host: FixedLayout,
+    dep: MemoryDep,
+    indirect_sizes: "dict[sympy.Symbol, int] | None" = None,
+    *,
+    op: "Operation | None" = None,
+) -> "SpyreTensorLayout | None":
+    """A one-entry-per-stick layout of a host-contiguous index over one device dim.
+
+    A gather reads such an index entry by entry along a single dim, as
+    ``_spread_small_gather_index`` lays out a 1-D index. The host-shape sparse
+    layout of a multi-dim index keeps each host dim outside the stick instead
+    (``index_spread_over_dims``), which a gather cannot serve. Returns ``None``
+    when the index is not host-contiguous or the layout does not serve ``dep``,
+    including a read in an order other than a linear walk of its loops (a
+    transposed view): one device dim cannot carry that order.
+    """
+    if not in_host.is_contiguous():
+        return None
+    numel = 1
+    for v in in_host.size:
+        numel *= int(concretize_expr(v))
+    target = sparse_stl_from_sizes_strides([numel], [1], in_host.dtype)
+    coords = gather_index_coords(target, dep, indirect_sizes, op=op)
+    if coords is None or not _is_linear_walk(coords[1]):
+        return None
+    return target
+
+
+def _is_linear_walk(coord: Expr) -> bool:
+    """Whether ``coord`` is a sum of non-negative integer multiples of loop variables."""
+    syms = coord.free_symbols
+    if not syms:
+        return True
+    if not coord.is_polynomial(*syms):
+        return False
+    poly = sympy.Poly(coord, *syms)
+    return poly.total_degree() == 1 and all(
+        c.is_Integer and c >= 0 for c in poly.coeffs()
+    )
+
+
+def index_spread_over_dims(coords: list[Expr]) -> bool:
+    """Whether an index read takes one entry per stick across several device dims.
+
+    Such a read (lane 0 of each stick, with more than one outer dim walked) is
+    one a gather cannot serve: a gather by a topk index laid out this way faults
+    the card or is rejected by the backend compiler. The index is restickified
+    to a layout whose entries walk one dim, as ``_spread_small_gather_index``
+    and ``sparse_target_for_unservable_read`` lay them out.
+    """
+    if coords[-1] != 0:
+        return False
+    return sum(1 for c in coords[:-1] if c.free_symbols) > 1
+
+
+def gather_index_coords(
+    stl: SpyreTensorLayout,
+    dep: MemoryDep,
+    indirect_sizes: "dict[sympy.Symbol, int] | None" = None,
+    *,
+    op: "Operation | None" = None,
+) -> "list[Expr] | None":
+    """The device coordinates of a gather's index read, if ``stl`` can serve it.
+
+    The one test of whether an index can stay in a layout, shared by layout
+    selection (``_multi_arg_pointwise_layouts``) and restickify insertion
+    (``compute_restickify_needed``) so the two agree on which indexes move.
+    ``None`` when the read is not addressable in ``stl`` or is spread one entry
+    per stick over several dims (``index_spread_over_dims``).
+    """
+    coords = try_device_coordinates(stl, dep, indirect_sizes, op=op)
+    if coords is None or index_spread_over_dims(coords):
+        return None
+    return coords
 
 
 def compute_restickify_needed(
@@ -4161,18 +4248,24 @@ def compute_restickify_needed(
     else:
         load = indirect_info_from_op(op).load
         ind_names, ind_sizes = load.names, load.sizes
-    idc = try_device_coordinates(in_stl, in_dep, ind_sizes, op=op)
     if in_dep.name in ind_names:
-        if idc is not None:
+        if gather_index_coords(in_stl, in_dep, ind_sizes, op=op) is not None:
             return False, None
         # An index the read cannot be served from (a flatten of a 2-D index whose
         # stick is on its outer dim): its entries go on a layout that can, as for
         # a value operand below. The target needs no pairing with the output, as
-        # an index never joins the output's stick.
+        # an index never joins the output's stick. The flat target is planned
+        # as STANDARD for a staggered index too (a float16 topk's):
+        # insert_ea_shuffle restores it before the restickify
+        # (restickify_requires_STANDARD).
+        flat = flat_index_target(in_host, in_dep, ind_sizes, op=op)
+        if flat is not None:
+            return True, flat
         sparse = sparse_target_for_unservable_read(
             in_stl, in_host, in_dep, ind_sizes, op=op
         )
         return True, sparse
+    idc = try_device_coordinates(in_stl, in_dep, ind_sizes, op=op)
     if idc is None:
         # A read the input cannot serve (flattening [8, 65] into [520] splits a
         # stick) may be served by the input's host shape in a sparse layout.
