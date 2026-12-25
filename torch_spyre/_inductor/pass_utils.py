@@ -3095,6 +3095,33 @@ def make_iteration_space_ownership(
     )
 
 
+def row_major_iteration_space_ownership(
+    op: Operation, splits: dict[sympy.Symbol, int]
+) -> TensorWorkDivision | None:
+    """Ownership of ``splits`` with the innermost loop's slices on adjacent
+    cores, or ``None`` when that is the default order already.
+
+    The default order varies the outermost loop fastest. A consumer that reads
+    the output through a reshape fusing two loops decomposes its fused loop
+    with the inner digit fastest, so only this order puts each slice on the
+    core the consumer reads it from.
+    """
+    iter_space = tuple(iteration_space_from_op(op))
+    work_slices = {sym: int(splits.get(sym, 1)) for sym in iter_space}
+    if sum(1 for n in work_slices.values() if n > 1) < 2:
+        return None
+    num_cores = math.prod(work_slices.values())
+    reversed_space = tuple(reversed(iter_space))
+    mapping = core_to_slice_mapping(
+        reversed_space, tuple(work_slices[s] for s in reversed_space), num_cores
+    )
+    return TensorWorkDivision(
+        work_slices,
+        {sym: mapping[sym] for sym in iter_space},
+        num_cores=num_cores,
+    )
+
+
 def commit_iteration_space_ownership(
     op: Operation, splits: dict[sympy.Symbol, int]
 ) -> None:

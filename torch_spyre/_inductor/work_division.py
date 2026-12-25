@@ -1452,7 +1452,8 @@ def _view_for_div(
     ``prep_cache`` (see :func:`_prep_for`).
 
     This is core ownership only, on the untiled buffer whatever the division's
-    tiling; how the tiling owns the buffer is :func:`_tile_view_for_div`.
+    tiling; how the tiling owns the buffer is :func:`_tile_view_for_div`. It
+    follows the division's ``core_order`` when it has one.
     """
     splits = division.splits
     # ``division`` is one of ``op``'s own candidates, built by _core_division
@@ -1462,6 +1463,7 @@ def _view_for_div(
         _prep_for(op, dep, buf_name, prep_cache),
         splits,
         {k: v for k, v in splits.items() if k in syms},
+        ownership=division.core_order,
     )
 
 

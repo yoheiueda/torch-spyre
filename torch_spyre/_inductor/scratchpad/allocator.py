@@ -45,6 +45,7 @@ from torch._inductor.graph import GraphLowering
 from torch_spyre._inductor.pass_utils import (
     PerCoreView,
     commit_iteration_space_ownership,
+    commit_tensor_work_division,
     concretize_expr,
     indirect_info_from_op,
     is_cpu_host_buffer,
@@ -55,6 +56,7 @@ from torch_spyre._inductor.pass_utils import (
     _is_matmul_op,
     is_topk,
     op_short_name,
+    row_major_iteration_space_ownership,
 )
 from torch_spyre._C import get_device_size_in_bytes
 from torch_spyre._inductor.views import stick_dims_from_size
@@ -2875,6 +2877,7 @@ class _DivisionPins:
     """
 
     FP8_GROUP = "fp8 matmul layout group"
+    INDIRECT_ACCESS = "indirect access entry split"
 
     def __init__(
         self, graph: GraphLowering, *, allow_deferred_read_candidates: bool
@@ -2901,7 +2904,7 @@ class _DivisionPins:
         if op.name in self._layout_group_reason:
             return self._layout_group_reason[op.name]
         if _is_indirect_access_op(op):
-            return "indirect access entry split"
+            return self.INDIRECT_ACCESS
         if _reads_offset_slice(op):
             return "offset slice read"
         if (
@@ -3553,8 +3556,40 @@ def commit_divisions(
             )
         commits.append((op, op_splits))
     for op, op_splits in commits:
-        commit_iteration_space_ownership(op, op_splits)
+        division = chosen.get(op.name)
+        if (
+            division is not None
+            and division.core_order is not None
+            and division.splits == {d: n for d, n in op_splits.items() if n > 1}
+        ):
+            commit_tensor_work_division(op, division.core_order)
+        else:
+            commit_iteration_space_ownership(op, op_splits)
         deferred.discard(op.name)
+
+
+def _row_major_variants(
+    op: Operation, divisions: Sequence[CoreDivisionAndTiling]
+) -> list[CoreDivisionAndTiling]:
+    """``divisions`` again in the row-major core order, where it differs from
+    the default one.
+
+    A consumer that reads ``op``'s output through a reshape fusing two of its
+    loops owns the fused loop's digits in row-major order, so without these the
+    pair shares slices but not cores and the output cannot stay in LX (#7393).
+    Offered for untiled divisions of output axes only.
+    """
+    # TODO: tiled, reduction-split and matmul divisions keep the default order.
+    if _is_matmul_op(op):
+        return []
+    variants = []
+    for division in divisions:
+        if division.reduction_syms or not division.tiling.is_untiled:
+            continue
+        order = row_major_iteration_space_ownership(op, division.splits)
+        if order is not None:
+            variants.append(replace(division, core_order=order))
+    return variants
 
 
 def _uneven_tile_sizes(
@@ -4681,6 +4716,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 divs = _legal_fixed_division(
                     op, [_upstream_core_division(graph, op)], reason
                 )
+                if reason == _DivisionPins.INDIRECT_ACCESS:
+                    # The pin holds the entry split, not which core takes
+                    # which slice of it.
+                    divs += _row_major_variants(op, divs)
             elif isinstance(op, ComputedBuffer) and op.is_no_op():
                 # A zero-element op emits no kernel, so it has no work to divide
                 # and its empty layout has no stick dims to enumerate (#4929).
@@ -4901,6 +4940,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 if key not in seen:
                     seen.add(key)
                     cds.append(division)
+        if not self._solver_generates_divisions:
+            # TODO: generate core orders in OpSplitSpace, so a solver that
+            # moves in the split space reaches them too.
+            cds.extend(_row_major_variants(op, cds))
         if cds:
             return cds, True
         return _legal_fixed_division(op, fixed(), "no enumerable candidate"), False

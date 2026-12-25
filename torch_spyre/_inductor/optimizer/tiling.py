@@ -14,8 +14,12 @@
 
 import math
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Optional
 
 import sympy
+
+if TYPE_CHECKING:
+    from torch_spyre._inductor.op_spec import TensorWorkDivision
 
 
 @dataclass(frozen=True)
@@ -132,12 +136,19 @@ class CoreDivisionAndTiling:
     ``(iteration symbol, trip count)`` per level, outermost first. A tiling is
     a split in time the way a core division is a split in space, so a view can
     carry both and be matched the same way. Empty when untiled.
+    ``core_order`` is the op's complete ownership when its cores take the
+    slices in an order other than the default one (see
+    :func:`~torch_spyre._inductor.pass_utils.make_iteration_space_ownership`).
+    Core order changes which core owns which slice of every buffer the op
+    reads and writes, so a residency pairs two ops only when their orders
+    agree too. ``None`` is the default order.
     """
 
     splits: dict[sympy.Symbol, int] = field(default_factory=dict)
     reduction_syms: frozenset[sympy.Symbol] = field(default_factory=frozenset)
     tiling: TileSpec = field(default_factory=TileSpec)
     tile_splits: tuple[tuple[sympy.Symbol, int], ...] = ()
+    core_order: Optional["TensorWorkDivision"] = None
 
     @property
     def cores_used(self) -> int:
@@ -169,4 +180,5 @@ class CoreDivisionAndTiling:
             f"~s{s}/{f}"
             for s, f in sorted(self.reduction_splits.items(), key=lambda i: str(i[0]))
         )
-        return " ".join(p for p in (out, red) if p) or "whole"
+        label = " ".join(p for p in (out, red) if p) or "whole"
+        return label if self.core_order is None else f"{label} row-major"
