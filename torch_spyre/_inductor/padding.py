@@ -177,7 +177,6 @@ from .pass_utils import (
     prepend_dim_valid_elements,
     redirect_computed_buffer_reads,
     replace_computed_buffer_body,
-    sparse_stl_from_sizes_strides,
     try_device_coordinates,
 )
 from .views import compute_coordinates, matching_dim
@@ -1175,6 +1174,21 @@ def _split_sliced_restickify(op: Operation, graph: GraphLowering) -> None:
     )
 
 
+def _rows_outer_sparse_stl(sizes: list, strides: list, dtype) -> SpyreTensorLayout:
+    """A sparse layout that keeps the host dims in host order, outermost first, with
+    the former stick dim just outside the new stick.
+
+    The restickify sweeps the former stick dim out to a whole stick, so that dim is
+    padded. Kept innermost, each row's sweep stays inside the row, and a split of
+    the outer dims shortens each core's span; outermost (``sparse_stl_from_sizes_
+    strides``), every core would span the whole buffer.
+    """
+    outer_first = sorted(range(len(sizes)), key=lambda d: -strides[d])
+    return SpyreTensorLayout(
+        sizes, strides, dtype, [outer_first[-1], *outer_first[:-1], -1]
+    )
+
+
 def _split_overlapping_restickify(
     op: Operation, graph: GraphLowering
 ) -> ComputedBuffer | None:
@@ -1217,7 +1231,7 @@ def _split_overlapping_restickify(
             dtype,
             sizes,
             strides,
-            sparse_stl_from_sizes_strides(sizes, strides, dtype),
+            _rows_outer_sparse_stl(sizes, strides, dtype),
         ),
         data=op.data,
     )
