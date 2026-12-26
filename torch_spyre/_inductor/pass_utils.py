@@ -107,8 +107,10 @@ from .loop_facts import (
     access_advance,
     enclosing_loops,
     is_looped,
+    loop_depth,
     loop_term,
     loop_variables,
+    read_advances_anywhere,
     repeating_levels,
     shared_loop_depth,
 )
@@ -4075,7 +4077,7 @@ def _former_stick_dim_outermost(
 # own, unrelated to the output's layout, and every pass that places or moves an
 # index asks the functions below rather than composing its own test:
 # ``index_read`` (whether an access can read its index in a layout) and
-# ``index_target`` (the layout an index moves to when its own cannot be read).
+# ``index_target`` / ``index_core_spread`` (the layout an index moves to).
 # ``stick_walk_breaks`` is the one fact they share with codegen: an index read one
 # entry per stick whose entries do not lie at stick addresses linear in a loop
 # variable is one the gather cannot address (#7395).
@@ -4184,9 +4186,8 @@ def index_target(
 ) -> "SpyreTensorLayout | None":
     """The layout an index moves to when its own cannot be read.
 
-    One entry per stick over a single device dim, as
-    ``_spread_small_gather_index`` lays out a 1-D index: a gather reads such an
-    index entry by entry along that dim. Only a host-contiguous index read as a
+    One entry per stick over a single device dim: a gather reads such an index
+    entry by entry along that dim. Only a host-contiguous index read as a
     linear walk of its loops fits one dim (a transposed view does not). None when
     no layout here serves the read.
     """
@@ -4210,6 +4211,84 @@ def _is_linear_walk(coord: Expr) -> bool:
     poly = sympy.Poly(coord, *syms)
     return poly.total_degree() == 1 and all(
         c.is_Integer and c >= 0 for c in poly.coeffs()
+    )
+
+
+def index_core_spread(
+    in_stl: SpyreTensorLayout,
+    in_host: FixedLayout,
+    dep: MemoryDep,
+    op: Operation,
+    cores: int,
+) -> "SpyreTensorLayout | None":
+    """One entry per stick for a short looped gather index, where that adds cores.
+
+    Work division splits a gather's index-entry dim in whole index sticks, and a
+    partial last stick not at all, while the value table's data dims never split.
+    Outside a counted loop the entry dim divides by entries instead
+    (``indirect_index_entry_syms``); inside one the per-trip index advance must stay
+    stick-aligned, so a packed index of fewer sticks than cores caps the gather at
+    that many cores, one for a one-stick index. Its output then cannot be divided
+    either, so it cannot reside in LX and the loop fetches it from HBM every trip.
+    Moving the index to one entry per stick (the other lanes padding the gather
+    never reads) lets the entry dim split per entry, for the cost of moving a few
+    sticks. The move joins the loop as a tiled member and runs once per trip.
+
+    None unless all of these hold: ``op`` is in a counted loop and reads this one
+    index, which it packs several entries to a stick (``index_stick_var``); the
+    loop body computes the index and reads it where it is written
+    (``_index_made_each_trip``); the index is 1-D int32 with a static count of
+    fewer sticks than ``cores``; and the largest divisor of that count within
+    ``cores`` exceeds the cores the packed index splits over.
+    """
+    if not is_looped(op) or index_stick_var(in_stl, dep, op=op) is None:
+        return None
+    # A second index left packed would still cap the entry dim, and its layout
+    # is not known while this one is planned.
+    if len(indirect_info_from_op(op).load.names) != 1:
+        return None
+    if len(in_host.size) != 1 or in_host.dtype != torch.int32:
+        return None
+    size = sympy.sympify(in_host.size[0])
+    if not size.is_number:
+        return None
+    entries = int(size)
+    eps = in_stl.elems_per_stick()
+    sticks = -(-entries // eps)
+    if sticks >= cores:
+        return None
+    packed = 1 if entries % eps else sticks
+    if _largest_divisor_within(entries, cores) <= packed:
+        return None
+    if not _index_made_each_trip(V.graph.get_buffer(dep.name), op, dep):
+        return None
+    return SpyreTensorLayout(
+        [entries, eps], [1, 0], in_stl.device_dtype, {(0,): entries, (1,): 1}
+    )
+
+
+def _largest_divisor_within(extent: int, cores: int) -> int:
+    """The most cores a dim of ``extent`` units splits over: the largest divisor of
+    ``extent`` within ``cores``, as work division picks it."""
+    return next(d for d in range(min(extent, cores), 0, -1) if extent % d == 0)
+
+
+def _index_made_each_trip(index_buf, op: Operation, dep: MemoryDep) -> bool:
+    """Whether a looped gather's index is computed in every loop of the gather and
+    read where it is written, so its move joins the loop as a tiled member.
+
+    Excludes a loop-invariant index (computed outside a loop the gather is in, or
+    not at all) and a per-trip slice of a larger index table: for either, the move
+    would run once per trip on a value that is the same, or addressed, every time,
+    and joining it as a tiled member miscounts that. (A loop-invariant index's own
+    restickify-padding clone also does not join the loop, issue #7036.) The
+    advancing-read exclusion keeps
+    ``TestForEachTileSubStickAdvanceE2E.test_substick_indirect_advance_is_refused``
+    refused with its documented ``UnalignedStickSplit`` failure rather than an
+    internal loop-structure error.
+    """
+    return shared_loop_depth(index_buf, op) == loop_depth(op) and not (
+        read_advances_anywhere(op, dep)
     )
 
 
@@ -4305,7 +4384,8 @@ def compute_restickify_needed(
         ind_names, ind_sizes = load.names, load.sizes
     if in_dep.name in ind_names:
         if index_read(in_stl, in_dep, ind_sizes, op=op) is not None:
-            return False, None
+            spread = index_core_spread(in_stl, in_host, in_dep, op, config.sencores)
+            return (False, None) if spread is None else (True, spread)
         # An index the read cannot be served from (a flatten of a 2-D index whose
         # stick is on its outer dim) moves to a layout that can. The target needs
         # no pairing with the output, as an index never joins the output's stick.

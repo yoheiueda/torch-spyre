@@ -1253,7 +1253,7 @@ class _GatherMulticoreScenarios:
         """A prime entry count (Q=37) has no divisor but 1 within any core count, so
         spreading its index would add no core: the index gets no relayout copy, and
         the partial-stick entry dim stays on one core."""
-        from torch_spyre._inductor import enforce_indirect_access_layout as eial
+        from torch_spyre._inductor import pass_utils
 
         def make():
             x = torch.rand(128, 64, 256, dtype=torch.float16).to("spyre")
@@ -1261,19 +1261,23 @@ class _GatherMulticoreScenarios:
             return x, i
 
         fn = self._gather_fn
-        with patch.object(
-            eial, "_insert_relayout_copy", wraps=eial._insert_relayout_copy
-        ) as relayout:
+        real_spread = pass_utils.index_core_spread
+        spreads = []
+
+        def record(*args, **kwargs):
+            spreads.append(real_spread(*args, **kwargs))
+            return spreads[-1]
+
+        with patch.object(pass_utils, "index_core_spread", side_effect=record):
             _, source_codes = run_and_get_code(
                 torch.compile(fn, dynamic=False), *make()
             )
-        # The value table may be relaid out too; only the index is int32.
-        index_copies = [
-            c.args[2].get_name()
-            for c in relayout.call_args_list
-            if c.args[2].get_dtype() == torch.int32
-        ]
-        self.assertEqual(index_copies, [], "the 37-entry index must not be spread")
+        self.assertTrue(spreads, "restickify planning must ask for a spread")
+        self.assertEqual(
+            [s for s in spreads if s is not None],
+            [],
+            "the 37-entry index must not be spread",
+        )
         self.assert_entry_dim_unsplit(source_codes[0], index_size=37, data_size=64)
         self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
@@ -1378,9 +1382,8 @@ class _GatherMulticoreScenarios:
             return_value=ConstraintResult(),
         )
         no_spread = patch(
-            "torch_spyre._inductor.enforce_indirect_access_layout."
-            "_spread_small_gather_index",
-            side_effect=lambda graph, op: op,
+            "torch_spyre._inductor.pass_utils.index_core_spread",
+            return_value=None,
         )
         with no_restickify_rule, no_spread:
             _, source_codes = run_and_get_code(
