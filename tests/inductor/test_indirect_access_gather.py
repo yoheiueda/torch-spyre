@@ -41,11 +41,13 @@ proving the pass works independently.
 
 """
 
+import math
 import os
 import sys
 from unittest.mock import patch
 
 import pytest
+import sympy
 import torch
 from torch._dynamo.utils import counters
 from torch._inductor.exc import InductorError
@@ -77,6 +79,7 @@ from torch_spyre._C import (  # noqa: E402
     get_device_dtype,
     get_elem_in_stick,
 )
+from torch_spyre._inductor.pass_utils import stick_walk_breaks  # noqa: E402
 from torch_spyre._inductor.constants import IDENTITY_OP, RESTICKIFY_OP  # noqa: E402
 from torch_spyre._inductor.op_spec import find_unimplemented  # noqa: E402
 from torch_spyre._inductor.work_division_constraints import ConstraintResult  # noqa: E402
@@ -2004,6 +2007,56 @@ def test_embedding_plain_tensor_table(seq_len):
         ids.to("spyre"), weight.to("spyre")
     )
     torch.testing.assert_close(out.cpu(), expected, atol=0, rtol=0)
+
+
+def test_gather_by_index_spread_over_two_device_dims():
+    """A flattened per-row topk index plus row offsets gathers the right rows.
+
+    topk lays its ``[32, 32]`` index out one entry per stick with the rows on
+    an outer dim. Flattened to 1,024 entries, the read walks both dims out of
+    stick order (#7395), so the index moves to one entry per stick over one
+    dim (``pass_utils.index_target``) before the gather reads it.
+    """
+    rows, groups, group = 32, 32, 32
+
+    def fn(x):
+        top = torch.topk(x.view(rows, groups, group).amax(-1), groups, dim=-1)
+        row_base = torch.arange(rows, device=x.device)[:, None] * groups
+        flat = (top.indices.long() + row_base).reshape(-1)
+        return x.reshape(rows * groups, group)[flat]
+
+    gen = torch.Generator().manual_seed(7)
+    # Distinct values per row, exact in float32, so topk has no ties.
+    x = torch.stack(
+        [torch.randperm(groups * group, generator=gen) for _ in range(rows)]
+    ).float()
+    torch._dynamo.reset()
+    out = torch.compile(fn, dynamic=False)(x.to("spyre"))
+    torch.testing.assert_close(out.cpu(), fn(x), atol=0, rtol=0)
+
+
+_D0 = sympy.Symbol("d0", integer=True, nonnegative=True)
+
+
+@pytest.mark.parametrize(
+    "coords,device_size,breaks",
+    [
+        # topk(logits [4, 8], 2).indices.flatten(): rows outer, entry d0 at stick d0.
+        ([sympy.floor(_D0 / 2), 0, sympy.Mod(_D0, 2), 0], [4, 1, 2, 64], []),
+        # x[idx.flatten()] with idx [4, 2] laid out transposed: sticks 0, 4, 1, 5, ...
+        ([sympy.Mod(_D0, 2), 0, sympy.floor(_D0 / 2), 0], [2, 1, 4, 64], [_D0]),
+        # #7395: 32 sticks per step, wrapping every 32 entries.
+        ([sympy.Mod(_D0, 32), 0, sympy.floor(_D0 / 32), 0], [32, 1, 32, 32], [_D0]),
+        # One dim per loop variable: no shared walk to judge.
+        ([_D0, 0], [8, 64], []),
+    ],
+    ids=["rows-outer", "transposed", "issue-7395", "one-dim"],
+)
+def test_stick_walk_breaks(coords, device_size, breaks):
+    """A one-entry-per-stick index walk is out of order when its sticks are not linear."""
+    coords = [sympy.sympify(c) for c in coords]
+    extent = math.prod(device_size[:-1])
+    assert stick_walk_breaks(coords, device_size, {_D0: extent}) == breaks
 
 
 if __name__ == "__main__":

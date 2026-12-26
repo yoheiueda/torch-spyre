@@ -37,6 +37,7 @@ from torch._inductor.ir import ComputedBuffer, Pointwise
 from torch._inductor.utils import fresh_cache
 from torch._inductor.virtualized import V
 from torch_spyre._C import (
+    DataFormats,
     ElementArrangement,
     SpyreTensorLayout,
     get_spyre_tensor_layout,
@@ -49,6 +50,7 @@ from torch_spyre._inductor.element_arrangement import validate_ops
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.propagate_hints import spyre_hint
 from torch_spyre._inductor.wsr import propagate_named_dims as pnd
+from indirect_access_common import capture_op_specs, flatten_op_specs
 from utils_inductor import (
     cached_randn,
     capture_backend_output_dirs,
@@ -2316,6 +2318,180 @@ class TestEAShuffle:
             return table[ids.long()]
 
         scores = self._routing_scores(rows)
+        table = _small_int_fp16((self._TOPK_EXPERTS, 64), 251)
+        args = (scores.to(DEVICE_NAME), table.to(DEVICE_NAME))
+        result = _run(fn, *args, reset_dynamo=True).cpu()
+        torch.testing.assert_close(result, fn(scores, table), atol=0, rtol=0)
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+    @pytest.mark.parametrize("rows", [2, 8])
+    def test_flat_gather_by_topk_index(self, rows, dtype):
+        """A gather reads the flattened topk index of several rows (#7389).
+
+        The ``[rows * k]`` read walks the index row-major, which none of its
+        candidate layouts serves, so the index is restickified before the
+        gather. This is the expert gather of transformers' ``batched_mm`` MoE.
+        """
+
+        def fn(scores, table):
+            _, ids = torch.topk(scores, self._TOPK_K, dim=-1)
+            return table[ids.reshape(-1)]
+
+        scores = self._routing_scores(rows).to(dtype)
+        table = _small_int_fp16((self._TOPK_EXPERTS, 64), 251)
+        args = (scores.to(DEVICE_NAME), table.to(DEVICE_NAME))
+        result = _run(fn, *args, reset_dynamo=True).cpu()
+        torch.testing.assert_close(result, fn(scores, table), atol=0, rtol=0)
+
+    @pytest.mark.parametrize("rows", [2, 4])
+    def test_gathers_share_flat_topk_index(self, rows):
+        """A 2-D gather and a flattened gather read one topk index.
+
+        Gemma 4's router scales each routing weight by ``per_expert_scale[ids]``
+        while its experts gather ``gate_up_proj[ids.reshape(-1)]``. Only the
+        flattened read moves the index, so the 2-D gather keeps reading it where
+        topk left it.
+        """
+
+        def fn(scores, scale, table):
+            _, ids = torch.topk(scores, self._TOPK_K, dim=-1)
+            return scale[ids], table[ids.reshape(-1)]
+
+        scores = self._routing_scores(rows)
+        scale = _small_int_fp16((self._TOPK_EXPERTS,), 97)
+        table = _small_int_fp16((self._TOPK_EXPERTS, 64), 251)
+        host = (scores, scale, table)
+        result = _run(fn, *(t.to(DEVICE_NAME) for t in host), reset_dynamo=True)
+        for got, want in zip(result, fn(*host)):
+            torch.testing.assert_close(got.cpu(), want, atol=0, rtol=0)
+
+    @pytest.mark.parametrize("rows", [1, 2])
+    def test_gathers_share_flat_chunk_index(self, rows):
+        """Two tables gathered by one flattened ``ids * chunks + c`` index.
+
+        An MoE decode gathers each expert's weights in ``chunks`` row blocks, by
+        the same integer index for the gate-up and the down projection. Each
+        gather moves the index to its own buffer, both by sweeping the one
+        allocation of the shared index.
+        """
+        chunks = 4
+
+        def fn(scores, t1, t2, scale, offsets):
+            _, ids = torch.topk(scores, self._TOPK_K, dim=-1)
+            entries = (ids.reshape(-1, 1) * scale + offsets).reshape(-1)
+            return t1[entries], t2[entries]
+
+        scores = self._routing_scores(rows)
+        shape = (self._TOPK_EXPERTS * chunks, 4, 64)
+        host = (
+            scores,
+            _small_int_fp16(shape, 251),
+            _small_int_fp16(shape, 241, base=1),
+            torch.full((1, 1), chunks, dtype=torch.int32),
+            torch.arange(chunks, dtype=torch.int32).reshape(1, chunks),
+        )
+        result = _run(fn, *(t.to(DEVICE_NAME) for t in host), reset_dynamo=True)
+        for got, want in zip(result, fn(*host)):
+            torch.testing.assert_close(got.cpu(), want, atol=0, rtol=0)
+
+    @staticmethod
+    def _flat_chunk_index_inputs(rows, chunks=4, experts=128):
+        """``ids [rows]`` int32 below ``experts`` and a table of exact small integers."""
+        g = torch.Generator().manual_seed(rows)
+        ids = torch.randint(0, experts, (rows,), generator=g, dtype=torch.int32)
+        return (
+            ids,
+            _small_int_fp16((experts * chunks, 4, 64), 251),
+            torch.full((1, 1), chunks, dtype=torch.int32),
+            torch.arange(chunks, dtype=torch.int32).reshape(1, chunks),
+        )
+
+    @staticmethod
+    def _gather_by_flat_chunk_index(ids, table, scale, offsets):
+        entries = (ids.reshape(-1, 1) * scale + offsets).reshape(-1)
+        return table[entries]
+
+    def test_flat_chunk_index_move_splits_across_cores(self):
+        """The restickify that moves a flat chunk index divides its rows over cores.
+
+        Moving the index sweeps whole sticks of its input, 32 entries per row of
+        4. Written straight into the flat layout, each row's sweep would run on
+        into the rows after it, and rows split across cores would race. The move
+        writes a buffer with a row of its own per index row instead, so it may
+        split, and a copy packs that buffer into the flat layout.
+        """
+        host = self._flat_chunk_index_inputs(rows=64)
+        fn = self._gather_by_flat_chunk_index
+        with fresh_cache(), capture_op_specs() as captured:
+            _run(fn, *(t.to(DEVICE_NAME) for t in host), reset_dynamo=True)
+        index_moves = [
+            spec
+            for spec in flatten_op_specs(captured)
+            if spec.op == "ReStickifyOpHBM"
+            and spec.args[-1].device_dtype == DataFormats.IEEE_INT32
+        ]
+        assert index_moves
+        for spec in index_moves:
+            cores = math.prod(split for _, split in spec.iteration_space.values())
+            assert cores > 1, spec.iteration_space
+
+        result = _run(fn, *(t.to(DEVICE_NAME) for t in host), reset_dynamo=True)
+        torch.testing.assert_close(result.cpu(), fn(*host), atol=0, rtol=0)
+
+    def test_flat_chunk_index_of_many_rows(self):
+        """A flat chunk index of 131,072 rows stays within each core's span.
+
+        The buffer the index move writes gives each row 32 sticks, 512 MB at this
+        size, over the 256 MB a core can address. Its rows are outermost, so the
+        row split divides it.
+        """
+        host = self._flat_chunk_index_inputs(rows=131072)
+        fn = self._gather_by_flat_chunk_index
+        result = _run(fn, *(t.to(DEVICE_NAME) for t in host), reset_dynamo=True)
+        torch.testing.assert_close(result.cpu(), fn(*host), atol=0, rtol=0)
+
+    @pytest.mark.parametrize("rows", [2, 4])
+    def test_bmm_by_flat_topk_index(self, rows):
+        """A bmm over the experts a flattened topk index gathers, as ``batched_mm`` does.
+
+        Moving the index sweeps whole sticks of topk's output, so it writes an
+        entry for every padding row of the stick, not only for ``rows``. Weights
+        in 0..2 differ between experts and ``h`` is 1 or 2, so every product sum
+        is an integer of at most 512, exact in DLFloat16.
+        """
+        experts, k, hidden, inner = 128, 8, 256, 128
+
+        def fn(scores, weights, h):
+            _, ids = torch.topk(scores, k, dim=-1)
+            selected = h.repeat_interleave(k, dim=0).unsqueeze(-1)
+            return torch.bmm(weights[ids.reshape(-1)], selected).squeeze(-1)
+
+        g = torch.Generator().manual_seed(rows)
+        perm = [torch.randperm(experts, generator=g) for _ in range(rows)]
+        scores = torch.stack(perm).half() / 128
+        weights = _small_int_fp16((experts, hidden, inner), 3)
+        h = _small_int_fp16((rows, inner), 2, base=1)
+        host = (scores, weights, h)
+        result = _run(fn, *(t.to(DEVICE_NAME) for t in host), reset_dynamo=True)
+        torch.testing.assert_close(result.cpu(), fn(*host), atol=0, rtol=0)
+
+    @pytest.mark.parametrize(
+        "view",
+        [lambda ids: ids[:, ::2], lambda ids: ids.t()],
+        ids=["every_other_k", "transposed"],
+    )
+    def test_flat_gather_by_topk_index_view(self, view):
+        """A gather reads a flattened view of a topk index that is not row-major.
+
+        ``ids[:, ::2]`` is read in a transposed order that one device dim cannot
+        carry, so that index keeps a layout following its host dims.
+        """
+
+        def fn(scores, table):
+            _, ids = torch.topk(scores, self._TOPK_K, dim=-1)
+            return table[view(ids).reshape(-1)]
+
+        scores = self._routing_scores(4)
         table = _small_int_fp16((self._TOPK_EXPERTS, 64), 251)
         args = (scores.to(DEVICE_NAME), table.to(DEVICE_NAME))
         result = _run(fn, *args, reset_dynamo=True).cpu()

@@ -63,13 +63,13 @@ from .pass_utils import (
     _fixed_read_layout,
     build_operation_alignment_inputs,
     concretize_expr,
-    device_coordinates,
     IndirectSide,
     indirect_info_from_op,
     iteration_space_from_op,
     iteration_space_with_splits,
     op_read_writes,
     per_trip_index,
+    index_stick_var,
 )
 from .views import AlignmentInputs, UnalignedStickSplit, align_tensors_pure
 
@@ -486,10 +486,9 @@ def _spread_small_gather_index(
         layout = _fixed_read_layout(index_buf)
         if not isinstance(layout, FixedTiledLayout):
             return op
-        # The entry's position in its stick: one free symbol while entries share
-        # sticks, none once each has a stick of its own.
-        stick_expr = device_coordinates(layout.device_layout, dep, None, op=op)[-1]
-        if len(stick_expr.free_symbols) != 1:
+        # Entries that share sticks; once each has a stick of its own the
+        # index is spread already.
+        if index_stick_var(layout.device_layout, dep, op=op) is None:
             continue
         if looped and not _index_made_each_trip(index_buf, op, dep):
             return op

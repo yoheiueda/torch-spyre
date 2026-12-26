@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import io
+from collections.abc import Iterable
 import itertools
 import math
 from contextlib import contextmanager
@@ -2691,11 +2692,8 @@ def indirect_forbidden_split_syms(op: "ComputedBuffer") -> set[Symbol]:
         if not (isinstance(d, MemoryDep) and d.name in index_names):
             continue
         layout = _fixed_read_layout(V.graph.get_buffer(d.name))
-        stick_expr = device_coordinates(layout.device_layout, d, None)[-1]
-        if len(stick_expr.free_symbols) != 1:
-            continue
-        stick_var = next(iter(stick_expr.free_symbols))
-        if stick_var in by_entry:
+        stick_var = index_stick_var(layout.device_layout, d)
+        if stick_var is None or stick_var in by_entry:
             continue
         eps = layout.device_layout.elems_per_stick()
         partial = (
@@ -2731,10 +2729,9 @@ def indirect_index_entry_stick_sizes(
         if not (isinstance(d, MemoryDep) and d.name in index_names):
             continue
         layout = _fixed_read_layout(V.graph.get_buffer(d.name))
-        stick_expr = device_coordinates(layout.device_layout, d, None)[-1]
-        if len(stick_expr.free_symbols) == 1:
+        sym = index_stick_var(layout.device_layout, d)
+        if sym is not None:
             # The largest stick wins, as in ``adjust_it_space_for_sticks``.
-            sym = next(iter(stick_expr.free_symbols))
             sizes[sym] = max(
                 sizes.get(sym, 0), int(layout.device_layout.elems_per_stick())
             )
@@ -4071,6 +4068,151 @@ def _former_stick_dim_outermost(
     )
 
 
+# --- The index operand of an indirect access ---------------------------------
+#
+# An index operand is an address, not a value: the access reads entry
+# ``f(loop vars)`` and uses it to address the table. Its layout has limits of its
+# own, unrelated to the output's layout, and every pass that places or moves an
+# index asks the functions below rather than composing its own test:
+# ``index_read`` (whether an access can read its index in a layout) and
+# ``index_target`` (the layout an index moves to when its own cannot be read).
+# ``stick_walk_breaks`` is the one fact they share with codegen: an index read one
+# entry per stick whose entries do not lie at stick addresses linear in a loop
+# variable is one the gather cannot address (#7395).
+
+
+def stick_walk_breaks(
+    coords: list[Expr], device_size: list, extents: Mapping[Symbol, int]
+) -> list[Symbol]:
+    """The loop variables whose one-entry-per-stick walk is out of stick order.
+
+    ``coords`` are the device coordinates of a read whose stick coordinate is
+    constant (lane 0). A variable that appears in one outer coordinate walks
+    one device dim, in order. One that appears in several walks them together,
+    and is in order only when the stick address it reaches is linear in it:
+    ``[floor(d0 / 2), 0, Mod(d0, 2), 0]`` reaches stick ``d0``, while
+    ``[Mod(d0, 32), 0, floor(d0 / 32), 0]`` jumps 32 sticks per step and wraps.
+    Variables without a concrete extent in ``extents`` are not judged.
+    """
+    if coords[-1].free_symbols or not all(
+        sympy.sympify(size).is_Integer for size in device_size[:-1]
+    ):
+        return []
+    outer = [c.free_symbols for c in coords[:-1]]
+    shared = {v for v in set().union(*outer) if sum(v in s for s in outer) > 1}
+    sizes = [int(size) for size in device_size[:-1]]
+    address = sum(
+        coord * math.prod(sizes[dim + 1 :]) for dim, coord in enumerate(coords[:-1])
+    )
+    breaks = []
+    for var in sorted(shared, key=str):
+        extent = extents.get(var)
+        if extent is None or not sympy.sympify(extent).is_Integer:
+            continue
+        others = {sym: 0 for sym in address.free_symbols if sym != var}
+        walk = [int(address.subs({**others, var: v})) for v in range(int(extent))]
+        steps = {b - a for a, b in zip(walk, walk[1:])}
+        if len(steps) > 1:
+            breaks.append(var)
+    return breaks
+
+
+def index_readers(ops: Iterable[Operation]) -> dict[str, list[Operation]]:
+    """The ops that read each buffer as a gather or scatter index, by buffer name."""
+    readers: dict[str, list[Operation]] = {}
+    for op in ops:
+        if isinstance(op, ComputedBuffer):
+            for name in indirect_info_from_op(op).load.names:
+                readers.setdefault(name, []).append(op)
+    return readers
+
+
+def index_stick_var(
+    stl: SpyreTensorLayout, dep: MemoryDep, *, op: "Operation | None" = None
+) -> "Symbol | None":
+    """The loop variable that walks an index's entries inside a stick, if one does.
+
+    One variable while the read takes several entries from each stick (a packed
+    index), None once each entry has a stick of its own or the stick coordinate
+    mixes variables. Work division counts such a variable in entries, and keeps
+    a partial last stick on one core in a counted loop. Raises ``Unsupported``
+    when the read is not addressable in ``stl``, as ``device_coordinates`` does.
+    """
+    stick = device_coordinates(stl, dep, None, op=op)[-1]
+    if len(stick.free_symbols) != 1:
+        return None
+    return next(iter(stick.free_symbols))
+
+
+@dataclass(frozen=True)
+class IndexRead:
+    """How an access reads its index in one layout."""
+
+    coords: list[Expr]
+    # Lane 0 of each stick: one entry per stick. Such a read sees the same
+    # entries in every element arrangement, since a stagger keeps lane 0.
+    per_stick: bool
+
+
+def index_read(
+    stl: SpyreTensorLayout,
+    dep: MemoryDep,
+    indirect_sizes: "dict[Symbol, int] | None" = None,
+    *,
+    op: "Operation | None" = None,
+) -> "IndexRead | None":
+    """How ``op`` reads its index ``dep`` in ``stl``, or None when it cannot.
+
+    None when the read is not addressable in ``stl`` (``try_device_coordinates``)
+    or reads one entry per stick out of stick order (``stick_walk_breaks``).
+    """
+    coords = try_device_coordinates(stl, dep, indirect_sizes, op=op)
+    if coords is None:
+        return None
+    per_stick = coords[-1] == 0
+    if per_stick and stick_walk_breaks(coords, list(stl.device_size), dep.ranges):
+        return None
+    return IndexRead(coords, per_stick)
+
+
+def index_target(
+    in_host: FixedLayout,
+    dep: MemoryDep,
+    indirect_sizes: "dict[Symbol, int] | None" = None,
+    *,
+    op: "Operation | None" = None,
+) -> "SpyreTensorLayout | None":
+    """The layout an index moves to when its own cannot be read.
+
+    One entry per stick over a single device dim, as
+    ``_spread_small_gather_index`` lays out a 1-D index: a gather reads such an
+    index entry by entry along that dim. Only a host-contiguous index read as a
+    linear walk of its loops fits one dim (a transposed view does not). None when
+    no layout here serves the read.
+    """
+    if not in_host.is_contiguous():
+        return None
+    numel = math.prod(int(concretize_expr(size)) for size in in_host.size)
+    target = sparse_stl_from_sizes_strides([numel], [1], in_host.dtype)
+    read = index_read(target, dep, indirect_sizes, op=op)
+    if read is None or not _is_linear_walk(read.coords[1]):
+        return None
+    return target
+
+
+def _is_linear_walk(coord: Expr) -> bool:
+    """Whether ``coord`` is a sum of non-negative integer multiples of loop variables."""
+    syms = coord.free_symbols
+    if not syms:
+        return True
+    if not coord.is_polynomial(*syms):
+        return False
+    poly = sympy.Poly(coord, *syms)
+    return poly.total_degree() == 1 and all(
+        c.is_Integer and c >= 0 for c in poly.coeffs()
+    )
+
+
 def sparse_target_for_unservable_read(
     stl: SpyreTensorLayout,
     in_host: FixedLayout,
@@ -4161,18 +4303,27 @@ def compute_restickify_needed(
     else:
         load = indirect_info_from_op(op).load
         ind_names, ind_sizes = load.names, load.sizes
-    idc = try_device_coordinates(in_stl, in_dep, ind_sizes, op=op)
     if in_dep.name in ind_names:
-        if idc is not None:
+        if index_read(in_stl, in_dep, ind_sizes, op=op) is not None:
             return False, None
         # An index the read cannot be served from (a flatten of a 2-D index whose
-        # stick is on its outer dim): its entries go on a layout that can, as for
-        # a value operand below. The target needs no pairing with the output, as
-        # an index never joins the output's stick.
-        sparse = sparse_target_for_unservable_read(
-            in_stl, in_host, in_dep, ind_sizes, op=op
-        )
-        return True, sparse
+        # stick is on its outer dim) moves to a layout that can. The target needs
+        # no pairing with the output, as an index never joins the output's stick.
+        # It is planned as STANDARD for a staggered index too (a float16 topk's):
+        # insert_ea_shuffle restores it before the restickify
+        # (restickify_requires_STANDARD).
+        target = index_target(in_host, in_dep, ind_sizes, op=op)
+        if target is None:
+            target = sparse_target_for_unservable_read(
+                in_stl, in_host, in_dep, ind_sizes, op=op
+            )
+            if (
+                target is not None
+                and index_read(target, in_dep, ind_sizes, op=op) is None
+            ):
+                target = None
+        return True, target
+    idc = try_device_coordinates(in_stl, in_dep, ind_sizes, op=op)
     if idc is None:
         # A read the input cannot serve (flattening [8, 65] into [520] splits a
         # stick) may be served by the input's host shape in a sparse layout.

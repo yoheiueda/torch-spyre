@@ -113,6 +113,7 @@ from .pass_utils import (
     alignment_coordinates,
     loop_var_ranges_from_dim_hints,
     per_trip_index,
+    stick_walk_breaks,
 )
 from .views import (
     align_tensors,
@@ -3243,6 +3244,52 @@ def _check_rounded_extent_fits(op_spec: OpSpec, stick_vars: set) -> None:
                 )
 
 
+def _refuse_index_spread_within_core(op_spec: OpSpec, indirect_access_subs) -> None:
+    """Refuse a gather whose cores walk a one-entry-per-stick index out of order.
+
+    An index read one entry per stick, with one loop variable split over two
+    outer device dims, is addressed right only while each core's entries lie at
+    stick addresses linear in that variable. ``[floor(d0 / 2), 0, Mod(d0, 2), 0]``
+    is such a walk; ``[Mod(d0, 32), 0, floor(d0 / 32), 0]`` (the dims in the
+    other order) is not, and a core reading several of its entries faults the
+    card (#7395). A core that reads a single entry addresses it correctly.
+    """
+    index_names = {
+        str(node.args[0])
+        for arg in op_spec.args
+        for coord in arg.device_coordinates
+        for node in coord.xreplace(indirect_access_subs).atoms(IndirectAccess)
+    }
+    per_core = {
+        var: int(extent) // int(slices)
+        for var, (extent, slices) in op_spec.iteration_space.items()
+        if sympy.sympify(extent).is_Integer
+    }
+    extents = {
+        var: int(extent)
+        for var, (extent, _) in op_spec.iteration_space.items()
+        if sympy.sympify(extent).is_Integer
+    }
+    for arg in op_spec.args:
+        if getattr(arg, "name", "") not in index_names:
+            continue
+        coords = arg.device_coordinates
+        breaks = [
+            var
+            for var in stick_walk_breaks(coords, arg.device_size, extents)
+            if per_core[var] > 1
+        ]
+        if breaks:
+            # Restickify planning moves an index read this way (index_read);
+            # one that still reaches codegen fails here rather than on the card.
+            raise Unsupported(
+                f"{op_spec.op}: index {arg.name} is read one entry per stick with "
+                f"{breaks[0]} spread over several device dims (coordinates "
+                f"{coords}), out of stick order, {per_core[breaks[0]]} entries "
+                "per core; the gather cannot address it"
+            )
+
+
 def simplify_op_spec(
     op_spec,
     indirect_sizes=None,
@@ -3268,6 +3315,9 @@ def simplify_op_spec(
     # ``entry_vars`` (``indirect_index_entry_syms``) divide by entries, not sticks
     # (a core may own fewer than one stick of one), so alignment must not round
     # them up. They come from work division's own predicate, never rebuilt here.
+
+    if indirect_access_subs:
+        _refuse_index_spread_within_core(op_spec, indirect_access_subs)
 
     new_op_space_splits, new_tensors, work_division_remap = align_tensors(
         op_spec.iteration_space,
